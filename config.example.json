@@ -1,0 +1,21 @@
+{
+  "feishu": {
+    "base_url": "https://open.feishu.cn/open-apis",
+    "wiki_base_url": "https://YOUR_TENANT.feishu.cn",
+    "app_id_env": "FEISHU_APP_ID",
+    "app_secret_env": "FEISHU_APP_SECRET",
+    "collection_title": "文章收藏"
+  },
+  "targets": {
+    "public": {
+      "space_id": "YOUR_PUBLIC_SPACE_ID",
+      "label": "公开飞书 Wiki"
+    },
+    "private": {
+      "parent_node_token": "YOUR_PRIVATE_PARENT_NODE_TOKEN",
+      "space_id": "YOUR_PRIVATE_SPACE_ID",
+      "label": "私密飞书 Wiki"
+    }
+  },
+  "storage_dir": "~/.local/share/x-feishu-archive"
+}

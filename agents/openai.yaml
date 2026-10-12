@@ -1,0 +1,6 @@
+interface:
+  display_name: "Link to Feishu Archive"
+  short_description: "Archive readable web text into a Feishu Wiki"
+  default_prompt: "Use $x-feishu-archive to archive this authorized article URL to my configured Feishu Wiki."
+policy:
+  allow_implicit_invocation: true
