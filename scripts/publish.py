@@ -6,6 +6,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import uuid
 from urllib.error import HTTPError
@@ -16,6 +17,20 @@ from convert import article_to_blocks, article_to_markdown
 
 class FeishuError(RuntimeError):
     pass
+
+
+def _normalized_markdown(value):
+    """飞书 Markdown 导出会转义标点；仅消除无损转义后再比较正文。"""
+    return re.sub(r"\\([!\"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])", r"\1", value)
+
+
+def _remote_matches(article, remote):
+    """以实际发布的结构块正文作为锚点，避免页面摘要干扰回读校验。"""
+    candidates = [block.get("text", "") for block in article.get("blocks", [])]
+    anchors = [text for text in candidates if len(text) >= 24][:3]
+    if not anchors:
+        anchors = [article["text"][:80]]
+    return article["source_url"] in remote and all(anchor in remote for anchor in anchors)
 
 
 def _credential(env_name):
@@ -68,8 +83,9 @@ class FeishuClient:
         simple, tables = [], []
         block_types = {"text": (2, "text"), "heading": (None, None), "bullet": (12, "bullet"), "ordered": (13, "ordered"), "quote": (15, "quote"), "code": (14, "code")}
         def flush_simple():
-            if simple:
-                self._append_children(document_id, document_id, list(simple)); simple.clear()
+            while simple:
+                batch, simple[:] = simple[:40], simple[40:]
+                self._append_children(document_id, document_id, batch)
         for block in blocks:
             if block["kind"] == "divider":
                 simple.append({"block_type": 22, "divider": {}})
@@ -141,15 +157,15 @@ def publish_article(article, markdown, config, target, client=None, existing_doc
         if checkpoint:
             checkpoint({"status": "publishing", "wiki_node_id": document["node_token"], "document_id": document["obj_token"]})
     document_id = document["obj_token"]
-    remote_before = client.markdown(document_id)
-    if article["source_url"] not in remote_before or article["text"][:80] not in remote_before:
+    remote_before = _normalized_markdown(client.markdown(document_id))
+    if not _remote_matches(article, remote_before):
         client.append_structure(document_id, article_to_blocks(article, include_resources=False))
         if checkpoint:
             checkpoint({"text_written": True})
     if article.get("content_mode") == "rich":
         client.append_images(document_id, article["resources"], state.get("media_state"), checkpoint)
-    remote = client.markdown(document_id)
-    if article["source_url"] not in remote or article["text"][:80] not in remote: raise FeishuError("远端回读校验失败")
+    remote = _normalized_markdown(client.markdown(document_id))
+    if not _remote_matches(article, remote): raise FeishuError("远端回读校验失败")
     wiki_base = config["feishu"].get("wiki_base_url", "").rstrip("/")
     wiki_url = f"{wiki_base}/wiki/{document['node_token']}" if wiki_base else None
     return {"status": "verified", "wiki_node_id": document["node_token"], "document_id": document_id, "wiki_url": wiki_url}

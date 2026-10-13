@@ -6,6 +6,7 @@
 """
 from html import unescape
 from html.parser import HTMLParser
+from urllib.parse import urljoin
 from urllib.request import Request, urlopen
 from utils import normalize_url
 
@@ -65,6 +66,11 @@ class _Text(HTMLParser):
         if self._cell is not None and not self._skip: self._cell.append(data)
 
 
+def _resource_url(source_url, resource_url):
+    """将页面内相对资源地址稳定地解析为可下载的绝对地址。"""
+    return urljoin(source_url, resource_url)
+
+
 def extract_article(url, timeout=20):
     source_url = normalize_url(url)
     request = Request(source_url, headers={"User-Agent": "x-feishu-archive/0.1 (+authorized personal archiving)"})
@@ -80,6 +86,7 @@ def extract_article(url, timeout=20):
     resources = []
     ignored = ("logo", "avatar", "icon", "emoji", "sprite", "pixel", "tracker")
     for resource in parser.resources:
+        resource = {**resource, "url": _resource_url(source_url, resource["url"])}
         url_lower = resource["url"].lower()
         if any(word in url_lower for word in ignored): continue
         if resource["kind"] == "img" and resource["width"].isdigit() and int(resource["width"]) <= 64: continue

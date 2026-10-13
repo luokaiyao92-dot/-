@@ -10,7 +10,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from convert import article_to_blocks, article_to_markdown
-from extract import _Text
+from extract import _Text, _resource_url
+from main import _load_article_override
 from publish import publish_article
 from utils import article_id, normalize_url
 
@@ -35,6 +36,21 @@ class CoreTests(unittest.TestCase):
     def test_resource_detector_ignores_decorative_images(self):
         parser = _Text(); parser.feed('<img src="/logo.png"><article><img src="https://a.test/photo.jpg" alt="正文配图说明文字"></article>')
         self.assertEqual(len(parser.resources), 2)
+
+    def test_relative_resource_url_is_resolved_from_article_origin(self):
+        self.assertEqual(
+            _resource_url("https://developers.openai.com/blog/article", "/images/cover.webp"),
+            "https://developers.openai.com/images/cover.webp",
+        )
+
+    def test_translation_override_rejects_another_source(self):
+        from tempfile import TemporaryDirectory
+        import json
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "translation.json"
+            path.write_text(json.dumps({"source_url": "https://example.com/other", "title": "译文", "text": "完整译文", "complete": True}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "来源 URL"):
+                _load_article_override(path, "https://example.com/article")
 
     def test_publish_refuses_unverified_target(self):
         with self.assertRaisesRegex(RuntimeError, "space_id"):
@@ -61,6 +77,17 @@ class CoreTests(unittest.TestCase):
         article = {"title": "文章", "source_url": "https://example.com/a", "text": "正文内容足够用于验证", "complete": True, "content_mode": "rich", "resources": [{"kind": "img", "path": "/tmp/a.jpg"}]}
         client = Client(); publish_article(article, "本地 Markdown", {"feishu": {"collection_title": "文章收藏"}}, {"space_id": "space"}, client)
         self.assertEqual(len(client.images), 1)
+
+    def test_publish_preserves_native_table_block(self):
+        class Client:
+            def list_nodes(self, space, parent): return [{"title": "文章收藏", "node_token": "folder"}] if parent is None else []
+            def create_node(self, space, title, parent=None): return {"node_token": "doc", "obj_token": "docx"}
+            def append_structure(self, document, blocks): self.blocks = blocks; self.written = "正文内容足够用于验证"
+            def append_images(self, document, resources, media_state=None, checkpoint=None): pass
+            def markdown(self, document): return f"https://example.com/a\\n{getattr(self, 'written', '')}"
+        article = {"title": "文章", "source_url": "https://example.com/a", "text": "正文内容足够用于验证", "complete": True, "blocks": [{"kind": "heading", "level": 2, "text": "技术要求"}, {"kind": "table", "rows": [["字段", "值"], ["模式", "原生表格"]]}]}
+        client = Client(); publish_article(article, "本地 Markdown", {"feishu": {"collection_title": "文章收藏"}}, {"space_id": "space"}, client)
+        self.assertIn({"kind": "table", "rows": [["字段", "值"], ["模式", "原生表格"]]}, client.blocks)
 
     def test_publish_checkpoints_document_before_writing(self):
         updates = []
