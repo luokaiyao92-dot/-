@@ -10,9 +10,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "scripts"))
 from convert import article_to_blocks, article_to_markdown
-from extract import _Text, _resource_url
+from extract import _Text, _deduplicate_rendered_blocks, _resource_url
 from main import _load_article_override
-from publish import publish_article
+from publish import FeishuClient, _normalized_markdown, publish_article
 from utils import article_id, normalize_url
 
 
@@ -37,11 +37,68 @@ class CoreTests(unittest.TestCase):
         parser = _Text(); parser.feed('<img src="/logo.png"><article><img src="https://a.test/photo.jpg" alt="正文配图说明文字"></article>')
         self.assertEqual(len(parser.resources), 2)
 
+    def test_parser_preserves_bold_and_link_runs(self):
+        parser = _Text(); parser.feed('<article><p>普通<strong>加粗</strong><a href="/guide">链接</a></p></article>')
+        self.assertEqual(parser.blocks[0]["elements"], [{"text": "普通"}, {"text": "加粗", "bold": True}, {"text": "链接", "url": "/guide"}])
+
+    def test_html_semantics_cover_text_heading_list_quote_code_table_and_image(self):
+        parser = _Text(); parser.feed('<article><h1>标题</h1><h2>章节</h2><p>正文</p><ul><li>列表</li></ul><blockquote>引用</blockquote><pre data-language="python">print(1)</pre><table><tr><th>列</th></tr><tr><td>值</td></tr></table><img src="/image.png" alt="正文图片说明"></article>')
+        self.assertEqual([block["kind"] for block in parser.blocks], ["heading", "heading", "text", "bullet", "quote", "code", "table"])
+        self.assertEqual(parser.blocks[-1]["rows"], [["列"], ["值"]])
+        self.assertEqual(parser.resources[0]["kind"], "img")
+
+    def test_document_title_is_not_repeated_as_body_heading(self):
+        article = {"title": "文章标题", "source_url": "https://example.com/a", "text": "正文内容足够用于验证", "complete": True, "blocks": [{"kind": "heading", "level": 1, "text": "文章标题"}, {"kind": "heading", "level": 2, "text": "章节"}]}
+        blocks = article_to_blocks(article)
+        self.assertNotIn({"kind": "heading", "level": 1, "text": "文章标题"}, blocks)
+        self.assertIn({"kind": "heading", "level": 2, "text": "章节"}, blocks)
+
+    def test_feishu_text_elements_keep_bold_and_link(self):
+        elements = FeishuClient._elements([{"text": "重点", "bold": True, "url": "https://example.com"}])
+        self.assertEqual(elements, [{"text_run": {"content": "重点", "text_element_style": {"bold": True, "link": {"url": "https://example.com"}}}}])
+
+    def test_remote_markdown_normalizes_html_entities_and_escapes(self):
+        self.assertEqual(_normalized_markdown("https://x.com/a?a=1&amp;s=2\\!"), "https://x.com/a?a=1&s=2!")
+
+    def test_unsupported_media_is_kept_as_native_source_link(self):
+        article = {"title": "标题", "source_url": "https://example.com/a", "text": "正文内容足够用于验证", "complete": True, "unsupported_resources": [{"kind": "video", "url": "https://example.com/a.mp4"}]}
+        blocks = article_to_blocks(article)
+        self.assertIn({"kind": "text", "text": "未归档video（原文链接）", "elements": [{"text": "未归档video（原文链接）", "url": "https://example.com/a.mp4"}]}, blocks)
+
+    def test_native_block_mapping_covers_all_supported_article_structure(self):
+        client = FeishuClient.__new__(FeishuClient); captured = []
+        client._append_children = lambda document, parent, children: captured.extend(children)
+        client._append_table = lambda document, rows: captured.append({"native_table": rows})
+        client.append_structure("doc", [
+            {"kind": "heading", "level": 1, "text": "一级章节"}, {"kind": "heading", "level": 2, "text": "二级章节"},
+            {"kind": "text", "text": "正文"}, {"kind": "bullet", "text": "无序项"}, {"kind": "ordered", "text": "有序项"},
+            {"kind": "quote", "text": "引用"}, {"kind": "code", "text": "print(1)"}, {"kind": "table", "rows": [["列"], ["值"]]},
+        ])
+        self.assertEqual([item["block_type"] for item in captured[:-1]], [3, 4, 2, 12, 13, 15, 14])
+        self.assertEqual(captured[-1], {"native_table": [["列"], ["值"]]})
+
     def test_relative_resource_url_is_resolved_from_article_origin(self):
         self.assertEqual(
             _resource_url("https://developers.openai.com/blog/article", "/images/cover.webp"),
             "https://developers.openai.com/images/cover.webp",
         )
+
+    def test_complete_repeated_rendering_is_removed_without_text_filtering(self):
+        original = [{"kind": "heading", "level": 1, "text": "标题"}] + [{"kind": "text", "text": f"正文段落 {index}：" + "这是用于验证完整重复渲染的内容。" * 8} for index in range(8)]
+        self.assertEqual(_deduplicate_rendered_blocks(original + original), original)
+
+    def test_complete_repeated_rendering_after_shell_prefix_is_removed(self):
+        original = [{"kind": "heading", "level": 1, "text": "标题"}] + [{"kind": "text", "text": f"正文段落 {index}：" + "这是用于验证完整重复渲染的内容。" * 8} for index in range(8)]
+        prefix = [{"kind": "heading", "level": 2, "text": "页面壳"}]
+        self.assertEqual(_deduplicate_rendered_blocks(prefix + original + original), prefix + original)
+
+    def test_leading_x_page_shell_heading_is_removed(self):
+        blocks = [{"kind": "heading", "level": 2, "text": "Conversation"}, {"kind": "heading", "level": 1, "text": "文章标题"}, {"kind": "text", "text": "正文"}]
+        self.assertEqual(_deduplicate_rendered_blocks(blocks), blocks[1:])
+
+    def test_short_repetition_is_not_removed(self):
+        block = {"kind": "text", "text": "短段落"}
+        self.assertEqual(_deduplicate_rendered_blocks([block, block]), [block, block])
 
     def test_translation_override_rejects_another_source(self):
         from tempfile import TemporaryDirectory

@@ -6,6 +6,7 @@
 """
 import argparse
 import json
+from time import perf_counter
 from pathlib import Path
 from convert import article_to_markdown
 from extract import extract_article
@@ -25,6 +26,7 @@ def _load_article_override(path, source):
 
 
 def run(url, config_path, publish=False, target=None, article_path=None):
+    started_at, timings = perf_counter(), {}
     config = read_json(config_path, {})
     targets = config.get("targets", {})
     if not target:
@@ -35,13 +37,20 @@ def run(url, config_path, publish=False, target=None, article_path=None):
     source = normalize_url(url); key = article_id(source); record_path = storage / "records" / f"{key}.json"
     record = read_json(record_path, {})
     if record.get("status") == "verified" and record.get("target") == target: return record
+    stage = perf_counter()
     article = _load_article_override(article_path, source) if article_path else extract_article(source)
+    timings["extract"] = round((perf_counter() - stage) * 1000)
     if article["content_mode"] == "rich":
+        stage = perf_counter()
         article["resources"] = stage_resources(article, storage / "output" / f"{key}_assets")
+        timings["media"] = round((perf_counter() - stage) * 1000)
+    stage = perf_counter()
     markdown = article_to_markdown(article)
     output = storage / "output" / f"{safe_name(article['title'])}_{key}.md"
     output.parent.mkdir(parents=True, exist_ok=True); output.write_text(markdown, encoding="utf-8")
-    record = {**record, "article_id": key, "source_url": source, "target": target, "content_mode": article["content_mode"], "resource_count": len(article.get("resources", [])), "language": article.get("language", "source"), "translation_mode": article.get("translation_mode", "none"), "markdown_path": str(output), "status": record.get("status", "markdown_ready")}
+    timings["convert_and_write"] = round((perf_counter() - stage) * 1000)
+    performance = {"stages_ms": timings, "total_ms": round((perf_counter() - started_at) * 1000), "script_model_tokens": 0}
+    record = {**record, "article_id": key, "source_url": source, "target": target, "content_mode": article["content_mode"], "resource_count": len(article.get("resources", [])), "language": article.get("language", "source"), "translation_mode": article.get("translation_mode", "none"), "markdown_path": str(output), "performance": performance, "status": record.get("status", "markdown_ready")}
     write_json_atomic(record_path, record)
     if publish:
         def checkpoint(update):
@@ -50,7 +59,11 @@ def run(url, config_path, publish=False, target=None, article_path=None):
         existing = None
         if record.get("document_id") and record.get("wiki_node_id"):
             existing = {"obj_token": record["document_id"], "node_token": record["wiki_node_id"]}
-        record.update(publish_article(article, markdown, config, targets[target], existing_document=existing, state=record, checkpoint=checkpoint)); write_json_atomic(record_path, record)
+        stage = perf_counter()
+        record.update(publish_article(article, markdown, config, targets[target], existing_document=existing, state=record, checkpoint=checkpoint))
+        timings["publish_and_verify"] = round((perf_counter() - stage) * 1000)
+        record["performance"] = {"stages_ms": timings, "total_ms": round((perf_counter() - started_at) * 1000), "script_model_tokens": 0}
+        write_json_atomic(record_path, record)
     return record
 
 
@@ -59,6 +72,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     try:
         result = run(args.url, args.config, args.publish, args.target, args.article_json)
-        print(f"[1/3] Markdown：{result['markdown_path']}"); print(f"[2/3] 状态：{result['status']}"); print("[3/3] 完成")
+        performance = result.get("performance", {})
+        print(f"[1/3] Markdown：{result['markdown_path']}"); print(f"[2/3] 状态：{result['status']}"); print(f"[3/3] 完成：{performance.get('total_ms', 0)} ms，脚本模型 Token 0")
     except Exception as error:
         raise SystemExit(f"归档失败：{error}")

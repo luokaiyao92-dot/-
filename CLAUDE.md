@@ -11,4 +11,5 @@ docs/ - 维护交接与发布验收约束
 
 <config>
 config.example.json - 非敏感的目标与环境变量名示例
+CHANGELOG.md - 已发布版本、变更摘要与可回退标签
 </config>

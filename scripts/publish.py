@@ -1,6 +1,6 @@
 """
 [INPUT]: 飞书应用身份、已验证目标空间及结构化文章块。
-[OUTPUT]: 提供目录解析、Docx 创建、原生文本/标题/列表/代码/表格写入和远端回读。
+[OUTPUT]: 提供目录解析、Docx 创建、保留行内样式的原生文本/标题/列表/代码/表格写入、有限重试和远端回读。
 [POS]: 唯一外部写入边界；以表格单元格子块保证结构化发布，只由获得用户发布确认的调用方使用。
 [PROTOCOL]: 变更时更新此头部，然后检查 CLAUDE.md
 """
@@ -8,8 +8,10 @@ import json
 import os
 import re
 import subprocess
+import time
 import uuid
-from urllib.error import HTTPError
+from html import unescape
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from convert import article_to_blocks, article_to_markdown
@@ -19,9 +21,17 @@ class FeishuError(RuntimeError):
     pass
 
 
+def _retry_delay(error, attempt):
+    retry_after = getattr(error, "headers", {}).get("Retry-After") if getattr(error, "headers", None) else None
+    try:
+        return min(float(retry_after), 3.0)
+    except (TypeError, ValueError):
+        return min(0.25 * (2 ** attempt), 1.0)
+
+
 def _normalized_markdown(value):
     """飞书 Markdown 导出会转义标点；仅消除无损转义后再比较正文。"""
-    return re.sub(r"\\([!\"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])", r"\1", value)
+    return unescape(re.sub(r"\\([!\"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])", r"\1", value))
 
 
 def _remote_matches(article, remote):
@@ -50,12 +60,19 @@ class FeishuClient:
         headers = {"Content-Type": "application/json; charset=utf-8"}
         if token: headers["Authorization"] = f"Bearer {token}"
         body = json.dumps(data, ensure_ascii=False).encode() if data is not None else None
-        try:
-            with urlopen(Request(self.base + path, body, headers, method=method), timeout=25) as response:
-                return json.loads(response.read().decode())
-        except HTTPError as error:
-            detail = error.read().decode("utf-8", "replace")[:800]
-            raise FeishuError(f"HTTP {error.code}: {detail}") from error
+        for attempt in range(3):
+            try:
+                with urlopen(Request(self.base + path, body, headers, method=method), timeout=25) as response:
+                    return json.loads(response.read().decode())
+            except HTTPError as error:
+                detail = error.read().decode("utf-8", "replace")[:800]
+                if error.code not in {429, 500, 502, 503, 504} or attempt == 2:
+                    raise FeishuError(f"HTTP {error.code}: {detail}") from error
+                time.sleep(_retry_delay(error, attempt))
+            except URLError as error:
+                if attempt == 2:
+                    raise FeishuError("飞书网络请求失败") from error
+                time.sleep(_retry_delay(error, attempt))
     def call(self, method, path, data=None):
         if self.token is None:
             token_result = self.request("POST", "/auth/v3/tenant_access_token/internal", {"app_id": self.app_id, "app_secret": self.secret})
@@ -72,15 +89,24 @@ class FeishuClient:
         if parent: data["parent_node_token"] = parent
         return self.call("POST", f"/wiki/v2/spaces/{space_id}/nodes", data)["node"]
     @staticmethod
-    def _elements(text):
-        return [{"text_run": {"content": text}}]
+    def _elements(value):
+        runs = value if isinstance(value, list) else [{"text": value}]
+        elements = []
+        for run in runs:
+            style = {}
+            if run.get("bold"): style["bold"] = True
+            if run.get("url"): style["link"] = {"url": run["url"]}
+            text_run = {"content": run["text"]}
+            if style: text_run["text_element_style"] = style
+            elements.append({"text_run": text_run})
+        return elements
     def _children(self, document_id, parent_id):
         return self.call("GET", f"/docx/v1/documents/{document_id}/blocks/{parent_id}/children").get("items", [])
     def _append_children(self, document_id, parent_id, children):
         return self.call("POST", f"/docx/v1/documents/{document_id}/blocks/{parent_id}/children", {"children": children, "index": -1})
     def append_structure(self, document_id, blocks):
         """按原生块写入；表格因单元格是子块而逐格填充。"""
-        simple, tables = [], []
+        simple = []
         block_types = {"text": (2, "text"), "heading": (None, None), "bullet": (12, "bullet"), "ordered": (13, "ordered"), "quote": (15, "quote"), "code": (14, "code")}
         def flush_simple():
             while simple:
@@ -90,13 +116,14 @@ class FeishuClient:
             if block["kind"] == "divider":
                 simple.append({"block_type": 22, "divider": {}})
             elif block["kind"] == "table":
-                flush_simple(); tables.append(block)
+                flush_simple()
                 self._append_table(document_id, block["rows"])
             elif block["kind"] in block_types:
                 block_type, field = block_types[block["kind"]]
                 if block["kind"] == "heading":
                     block_type, field = 2 + block["level"], f"heading{block['level']}"
-                simple.append({"block_type": block_type, field: {"elements": self._elements(block["text"])}})
+                content = block.get("elements") or block["text"]
+                simple.append({"block_type": block_type, field: {"elements": self._elements(content)}})
         flush_simple()
     def _append_table(self, document_id, rows):
         if not rows:
